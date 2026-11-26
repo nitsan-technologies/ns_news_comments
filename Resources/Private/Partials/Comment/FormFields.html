@@ -62,9 +62,7 @@
             </div>
         </div>
     </div>
-    <f:form.hidden name="captcha" value="{captcha}" class="captcha"/>
     <f:form.hidden name="captchapath" value="{captcha_path}" class="captcha_path"/>
-    <f:form.hidden name="verification" value="{verification}" class="verification"/>
 </f:if>
 
 <f:if condition="{settings.termsRequired}">
@@ -101,4 +99,7 @@
 <f:form.hidden property="pageid" id="pageid" value="{pageid}"/>
 <f:form.hidden name="approval" id="approval" value="{approvalFlag}"/>
 <f:form.hidden name="approvalHmac" id="approvalHmac" value="{approvalHmac}"/>
+<f:form.hidden name="captchaMode" value="{captchaMode}"/>
+<f:form.hidden name="captchaModeHmac" value="{captchaModeHmac}"/>
+<f:form.hidden name="csrfToken" value="{csrfToken}"/>
 <f:form.hidden name="dataType" id="dataType" value="json" />

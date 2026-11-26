@@ -84,6 +84,15 @@ function submitComment() {
                 },
                 success: function(response) {
                     var parsedResponse = nsNewsCommentsParseResponse(response);
+                    if (parsedResponse.error === 'csrf') {
+                        alert('Your session expired. Please reload the page and try again.');
+                        window.location.reload();
+                        return;
+                    }
+                    if (parsedResponse.error === 'captcha') {
+                        showCaptchaError();
+                        return;
+                    }
                     if (parsedResponse.error === 'validation') {
                         showValidationErrors(parsedResponse.fields);
                         return;
@@ -123,6 +132,15 @@ function submitComment() {
                     },
                     error: function(jqXHR, textStatus, errorThrown) {
                         var parsedResponse = nsNewsCommentsParseResponse(jqXHR.responseText);
+                        if (parsedResponse.error === 'csrf') {
+                            alert('Your session expired. Please reload the page and try again.');
+                            window.location.reload();
+                            return;
+                        }
+                        if (parsedResponse.error === 'captcha') {
+                            showCaptchaError();
+                            return;
+                        }
                         if (parsedResponse.error === 'validation') {
                             showValidationErrors(parsedResponse.fields);
                             return;
@@ -133,8 +151,17 @@ function submitComment() {
                         $('.tx_nsnewscomments #submit').attr('disabled', false);
                         $('.tx_nsnewscomments #submit').css('cursor', 'pointer');
                         var parsedResponse = nsNewsCommentsParseResponse(jqXHR.responseText);
+                        if (parsedResponse.error === 'csrf' || parsedResponse.error === 'captcha') {
+                            if (parsedResponse.error === 'captcha') {
+                                showCaptchaError();
+                            }
+                            return;
+                        }
                         if (parsedResponse.error === 'validation') {
                             showValidationErrors(parsedResponse.fields);
+                            return;
+                        }
+                        if (jqXHR.status >= 400) {
                             return;
                         }
                         $('.tx_nsnewscomments #comment-form')[0].reset();
@@ -257,14 +284,10 @@ function validateField() {
             $(".tx_nsnewscomments #nsnewscomments-captcha_valid_error").hide();
             var flag = 0;
         } else {
-            if (validateCaptcha($('.tx_nsnewscomments #nsnewscomments-captcha').val()) == 'true') {
-                $(".tx_nsnewscomments #nsnewscomments-captcha").parent().removeClass('has-error'); // remove it
-            } else {
-                $(".tx_nsnewscomments #nsnewscomments-captcha_valid_error").show();
-                $(".tx_nsnewscomments #nsnewscomments-captcha_error").hide();
-                $(".tx_nsnewscomments #nsnewscomments-captcha").parent().addClass('has-error');
-                var flag = 0;
-            }
+            // Server-side createAction validates the captcha session; client only checks non-empty.
+            $(".tx_nsnewscomments #nsnewscomments-captcha").parent().removeClass('has-error');
+            $(".tx_nsnewscomments #nsnewscomments-captcha_valid_error").hide();
+            $(".tx_nsnewscomments #nsnewscomments-captcha_error").hide();
         }
     }
 
@@ -303,6 +326,16 @@ function showValidationErrors(fields) {
         $('.tx_nsnewscomments #terms').closest('.ns-form-group').addClass('has-error');
         $('.tx_nsnewscomments #terms_error').show();
     }
+}
+
+function showCaptchaError() {
+    if (!$('.tx_nsnewscomments #nsnewscomments-captcha').length) {
+        return;
+    }
+    $('.tx_nsnewscomments #nsnewscomments-captcha').parent().addClass('has-error');
+    $('.tx_nsnewscomments #nsnewscomments-captcha_valid_error').show();
+    $('.tx_nsnewscomments #nsnewscomments-captcha_error').hide();
+    refreshCaptcha();
 }
 
 // Custom validation for onfocus
@@ -415,26 +448,6 @@ function removeDefaultValidation() {
     $(".tx_nsnewscomments #nsnewscomments-captcha").parent().removeClass('has-error');
     $(".tx_nsnewscomments #nsnewscomments-captcha_error").hide();
     $(".tx_nsnewscomments #nsnewscomments-captcha_valid_error").hide();
-}
-
-// Validate Captcha field using ajax request
-function validateCaptcha(captcha) {
-
-    var dataString = 'captcha=' + captcha;
-    var url = $('.tx_nsnewscomments .verification').val();
-    var response = $.ajax({
-        type: 'POST',
-        async: false,
-        url: url,
-        data: dataString,
-        success: function(response) {
-
-        },
-        error: function() {
-            alert('Captcha not Mathched');
-        }
-    });
-    return response.responseText;
 }
 
 // Validate Email field

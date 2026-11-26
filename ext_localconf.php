@@ -40,3 +40,9 @@ $GLOBALS['TYPO3_CONF_VARS']['SYS']['formEngine']['nodeResolver'][1791957358] = [
     'priority' => 40,
     'class' => \Nitsan\NsNewsComments\Form\Resolver\PremiumStripFlexFormNoTabsContainerResolver::class,
 ];
+
+// Captcha image via TYPO3 eID (not Resources/Public/PHP/*.php).
+// Use a static callable array so the dispatcher does not instantiate the Extbase
+// CommentController (which needs a request-bound ConfigurationManager).
+$GLOBALS['TYPO3_CONF_VARS']['FE']['eID_include']['ns_news_comments_captcha'] =
+    [CommentController::class, 'processCaptchaEid'];

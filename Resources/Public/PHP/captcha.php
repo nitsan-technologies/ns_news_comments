@@ -1,9 +1,10 @@
 <?php
 
-session_name('ns_news_comments_captcha');
-session_start();
-include('phptextClass.php');
-/*create class object*/
-$phptextObj = new phptextClass();
-/*phptext function to genrate image with text*/
-$phptextObj->phpcaptcha('#162453', '#fff', 120, 40, 10, 25);
+/**
+ * @deprecated Use TYPO3 eID `ns_news_comments_captcha` instead.
+ * Kept only so old cached HTML does not 404; responds with Gone.
+ */
+http_response_code(410);
+header('Content-Type: text/plain; charset=utf-8');
+echo 'Gone. Captcha is served via ?eID=ns_news_comments_captcha';
+exit;

@@ -103,7 +103,10 @@ function submitComment() {
                     }
                     // GET HTML for comment list (strip captcha imgs so AJAX parse does not regenerate sessions)
                     $.get(location.href, function (html) {
-                        html = String(html).replace(/(<img\b[^>]*\bsrc=["'])[^"']*captcha\.php[^"']*/gi, '$1');
+                        html = String(html).replace(
+                            /(<img\b[^>]*\bsrc=["'])[^"']*(?:captcha\.php|eID=ns_news_comments_captcha)[^"']*/gi,
+                            '$1'
+                        );
                         $(".tx_nsnewscomments #comments-list").html($('<div>').append($.parseHTML(html)).find('.tx_nsnewscomments #comments-list').children());
                         $.each(parsedResponse, function(key, val) {
                             if (val.parentId == '') {
@@ -462,11 +465,19 @@ function validateName($name) {
     return nameReg.test($name);
 }
 
-// Referech Captcha
+// Refresh Captcha — keep eID query params; only bump cache-buster
 function refreshCaptcha() {
     var img = document.getElementById('nsnewscomments-captchaimg');
-    if (img) {
-        img.src = img.src.substring(0, img.src.lastIndexOf("?")) + "?rand=" + Math.random() * 1000;
+    if (!img || !img.src) {
+        return;
+    }
+    try {
+        var url = new URL(img.src, window.location.href);
+        url.searchParams.set('r', String(Math.random() * 1000));
+        url.searchParams.delete('rand');
+        img.src = url.toString();
+    } catch (e) {
+        img.src = img.src.replace(/([?&])(r|rand)=[^&]*/, '$1r=' + (Math.random() * 1000));
     }
 }
 

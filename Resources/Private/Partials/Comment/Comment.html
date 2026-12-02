@@ -17,8 +17,9 @@
                 </span>
             </div>
             <div class="comment-link">
-                <a href="#" onclick='window.open("{comment.paramlink}");return false;'>
-                </a>
+                <f:if condition="{comment.paramlink}">
+                    <a href="{comment.paramlink}" target="_blank" rel="noopener noreferrer"></a>
+                </f:if>
             </div>
         </div>
 

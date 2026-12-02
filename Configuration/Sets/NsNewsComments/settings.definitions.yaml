@@ -117,6 +117,3 @@ settings:
     category: nsNewsComments.settings
     type: string
     default: 'EXT:ns_news_comments/Resources/Public/js/jquery-3.6.3.min.js'
-    enum:
-      EXT:ns_news_comments/Resources/Public/js/jquery-3.6.3.min.js: v3.x
-      EXT:ns_news_comments/Resources/Public/js/jquery-2.2.4.min.js: v2.x

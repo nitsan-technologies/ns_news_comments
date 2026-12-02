@@ -33,15 +33,16 @@ use GeorgRinger\News\Domain\Repository\NewsRepository;
 use Nitsan\NsNewsComments\Domain\Model\Comment;
 use Nitsan\NsNewsComments\Domain\Repository\CommentRepository;
 use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
 use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Core\Environment;
 use TYPO3\CMS\Core\Crypto\HashService;
 use TYPO3\CMS\Core\Http\NormalizedParams;
+use TYPO3\CMS\Core\Http\Response;
+use TYPO3\CMS\Core\Http\Stream;
 use TYPO3\CMS\Core\Site\Entity\Site;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
-use TYPO3\CMS\Core\Utility\ExtensionManagementUtility;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
-use TYPO3\CMS\Core\Utility\PathUtility;
 use TYPO3\CMS\Core\Utility\VersionNumberUtility;
 use TYPO3\CMS\Extbase\Configuration\ConfigurationManagerInterface;
 use TYPO3\CMS\Extbase\Mvc\Controller\ActionController;
@@ -83,6 +84,12 @@ class CommentController extends ActionController
 
     private const APPROVAL_HMAC_SECRET = 'ns_news_comments_approveComment';
 
+    private const CAPTCHA_MODE_HMAC_SECRET = 'ns_news_comments_captchaMode';
+
+    private const CSRF_HMAC_SECRET = 'ns_news_comments_csrf';
+
+    private const CSRF_COOKIE_NAME = 'ns_news_comments_form';
+
     private const CAPTCHA_SESSION_NAME = 'ns_news_comments_captcha';
 
     private const CAPTCHA_SESSION_KEY = 'ns_news_comments_captcha_code';
@@ -110,12 +117,22 @@ class CommentController extends ActionController
             VersionNumberUtility::getCurrentTypo3Version()
         );
         $getData = $this->request->getQueryParams();
-        $postData = $this->request->getParsedBody();
-        $requestData = array_merge($getData, (array)$postData);
+        $postData = (array)$this->request->getParsedBody();
+        // Deep-merge plugin args so POST fields do not drop GET Storagepid / HMACs
+        // from the form action query string used by AJAX create.
+        $pluginArgs = array_merge(
+            (array)($getData['tx_nsnewscomments_newscomment'] ?? []),
+            (array)($postData['tx_nsnewscomments_newscomment'] ?? [])
+        );
+        $requestData = array_merge($getData, $postData);
+        $requestData['tx_nsnewscomments_newscomment'] = $pluginArgs;
         $newsArr = $requestData['tx_news_pi1'] ?? [];
-        $pluginArgs = $requestData['tx_nsnewscomments_newscomment'] ?? [];
         $postedComment = is_array($pluginArgs['newComment'] ?? null) ? $pluginArgs['newComment'] : [];
         $this->newsUid = (int)($newsArr['news'] ?? $postedComment['newsuid'] ?? $pluginArgs['newsuid'] ?? 0);
+        // Optional TypoScript/FlexForm pin for standalone pages without tx_news_pi1[news].
+        if ($this->newsUid < 1 && !empty($this->settings['newsUid'])) {
+            $this->newsUid = (int)$this->settings['newsUid'];
+        }
 
         if ($this->typo3VersionArray['version_main'] <= 12) {
             // @extensionScannerIgnoreLine
@@ -127,20 +144,21 @@ class CommentController extends ActionController
             ConfigurationManagerInterface::CONFIGURATION_TYPE_FRAMEWORK
         );
 
-        if (empty($extbaseFrameworkConfiguration['persistence']['storagePid'])) {
-            $pluginArgs = $requestData['tx_nsnewscomments_newscomment'] ?? [];
-            $requestedPid = trim((string)($pluginArgs['Storagepid'] ?? ''));
-            $requestedHmac = (string)($pluginArgs['storagePidHmac'] ?? '');
-            if ($this->isTrustedStoragePid($requestedPid, $requestedHmac)) {
-                $currentPid['persistence']['storagePid'] = $requestedPid;
-            } elseif (!empty($this->settings['storagePid'])) {
-                $currentPid['persistence']['storagePid'] = $this->settings['storagePid'];
+        // Prefer HMAC-signed Storagepid from the list form (AJAX create has no plugin
+        // FlexForm/pages and may already have a wrong default storagePid).
+        $requestedPid = trim((string)($pluginArgs['Storagepid'] ?? ''));
+        $requestedHmac = (string)($pluginArgs['storagePidHmac'] ?? '');
+        if ($this->isTrustedStoragePid($requestedPid, $requestedHmac)) {
+            $extbaseFrameworkConfiguration['persistence']['storagePid'] = $requestedPid;
+            $this->configurationManager->setConfiguration($extbaseFrameworkConfiguration);
+        } elseif (empty($extbaseFrameworkConfiguration['persistence']['storagePid'])) {
+            if (!empty($this->settings['storagePid'])) {
+                $storagePid = $this->settings['storagePid'];
             } else {
-                $currentPid['persistence']['storagePid'] = $this->pageUid;
+                $storagePid = $this->pageUid;
             }
-            $this->configurationManager->setConfiguration(
-                array_merge($extbaseFrameworkConfiguration, $currentPid)
-            );
+            $extbaseFrameworkConfiguration['persistence']['storagePid'] = $storagePid;
+            $this->configurationManager->setConfiguration($extbaseFrameworkConfiguration);
         }
     }
 
@@ -165,19 +183,16 @@ class CommentController extends ActionController
         if ($this->newsUid) {
             $comments = $this->commentRepository->getCommentsByNews($this->newsUid)->toArray();
 
-            if (isset($this->settings['captcha']) && ($this->settings['captcha'] == '0' || $this->settings['captcha'] == '')) {
-                $paths = $this->captchaVerificationPath();
-                $captcha_path = $paths['captcha'] . '?' . rand();
-                $this->view->assignMultiple([
-                    'captcha_path' => $captcha_path,
-                    'verification' => $paths['verification'],
-                ]);
+            $captchaMode = $this->resolveCaptchaModeFromSettings($setting);
+            if ($captchaMode === '0') {
+                $this->view->assign('captcha_path', $this->buildCaptchaEidUrl());
             }
 
             if ((string)($setting['global'] ?? '') === '1') {
                 $setting = array_merge($setting, $this->getGlobalDateTimeFormats());
             }
 
+            $csrf = $this->issueCsrfToken();
             $approvalFlag = $this->isCommentApprovalRequired() ? '1' : '0';
             $this->view->assignMultiple([
                 'comments' => $comments,
@@ -186,13 +201,26 @@ class CommentController extends ActionController
                 'pid' => $pid,
                 'pidHmac' => $this->hmacStoragePid((string)$pid),
                 'approvalFlag' => $approvalFlag,
-                'approvalHmac' => $this->hmacApprovalFlag($approvalFlag),
+                'approvalHmac' => $this->hmacApprovalFlag(
+                    $this->buildApprovalPayload($this->pageUid, $approvalFlag)
+                ),
+                'captchaMode' => $captchaMode,
+                'captchaModeHmac' => $this->hmacCaptchaMode(
+                    $this->buildCaptchaModePayload($this->pageUid, $captchaMode)
+                ),
+                'csrfToken' => $csrf['token'],
                 'settings' => $setting,
             ]);
-        } else {
-            $error = LocalizationUtility::translate('tx_nsnewscomments_domain_model_comment.errorMessage', 'NsNewsComments');
-            $this->addFlashMessage($error, '', ContextualFeedbackSeverity::ERROR);
+
+            $response = $this->htmlResponse();
+            if ($csrf['setCookie'] !== '') {
+                $response = $response->withAddedHeader('Set-Cookie', $csrf['setCookie']);
+            }
+
+            return $response;
         }
+        $error = LocalizationUtility::translate('tx_nsnewscomments_domain_model_comment.errorMessage', 'NsNewsComments');
+        $this->addFlashMessage($error, '', ContextualFeedbackSeverity::ERROR);
         return $this->htmlResponse();
     }
 
@@ -206,8 +234,13 @@ class CommentController extends ActionController
     public function createAction(Comment $newComment): ResponseInterface
     {
         $arguments = $this->request->getArguments();
-        $captchaCode = (string)($arguments['captcha_code'] ?? '');
-        if ($this->isCaptchaRequired() || $captchaCode !== '') {
+        if (!$this->isValidCsrfToken((string)($arguments['csrfToken'] ?? ''))) {
+            return $this->jsonResponse(json_encode(['error' => 'csrf']))->withStatus(403);
+        }
+        // Captcha on/off comes from HMAC-signed captchaMode (list form), never from
+        // "was captcha_code posted?" — AJAX typeNum create has no FlexForm settings.
+        if ($this->isCaptchaRequired($arguments)) {
+            $captchaCode = (string)($arguments['captcha_code'] ?? '');
             if (!$this->isValidCaptcha($captchaCode)) {
                 return $this->jsonResponse(json_encode(['error' => 'captcha']))->withStatus(400);
             }
@@ -251,9 +284,13 @@ class CommentController extends ActionController
             return $this->jsonResponse(json_encode(['error' => 'news']))->withStatus(400);
         }
 
+        // Reset request-controlled internals; trusted form fields stay above.
         $newComment->setNewsuid($this->newsUid);
         $newComment->setPageid($this->pageUid);
         $newComment->setCrdate(time());
+        $newComment->setParamlink('');
+        $newComment->setCaptcha('');
+        $newComment->setHidden(0);
         $language = $this->context->getPropertyFromAspect('language', 'id');
         $newComment->setSysLanguageUid($language);
 
@@ -352,74 +389,270 @@ class CommentController extends ActionController
     }
 
     /**
-     * getPath for composer based setup
-     * @param $path
-     * @param $extName
-     * @return string
+     * TYPO3 eID entry point for captcha images (?eID=ns_news_comments_captcha).
+     * Registered in ext_localconf.php — kept on this controller to avoid extra classes.
      */
-    public function getPath($path, $extName): string
+    public static function processCaptchaEid(ServerRequestInterface $request): ResponseInterface
     {
-        $publicPath = sprintf('EXT:%s/Resources/Public/%s', $extName, ltrim((string)$path, '/'));
-        $url = $this->publicResourceUrl($publicPath);
-        $pathPart = parse_url($url, PHP_URL_PATH);
+        $result = self::generateCaptchaImage();
+        $stream = new Stream('php://temp', 'rw');
+        $stream->write($result['body']);
+        $stream->rewind();
 
-        return ltrim((string)($pathPart ?? $url), '/');
+        $response = new Response($stream, 200);
+        foreach ($result['headers'] as $name => $value) {
+            $response = $response->withHeader($name, $value);
+        }
+
+        return $response;
+    }
+
+    private function buildCaptchaEidUrl(): string
+    {
+        $normalizedParams = $this->request->getAttribute('normalizedParams');
+        $siteUrl = $normalizedParams instanceof NormalizedParams
+            ? rtrim($normalizedParams->getSiteUrl(), '/')
+            : '';
+
+        return $siteUrl . '/?eID=ns_news_comments_captcha&r=' . random_int(0, mt_getrandmax());
     }
 
     /**
-     * @return array{captcha: string, verification: string}
+     * @return array{body: string, headers: array<string, string>}
      */
-    private function captchaVerificationPath(): array
-    {
-        if (class_exists(\TYPO3\CMS\Core\SystemResource\SystemResourceFactory::class)) {
-            return [
-                'captcha' => $this->publicResourceUrl('EXT:ns_news_comments/Resources/Public/PHP/captcha.php'),
-                'verification' => $this->publicResourceUrl('EXT:ns_news_comments/Resources/Public/PHP/verify.php'),
-            ];
+    private static function generateCaptchaImage(
+        string $textColor = '#162453',
+        string $backgroundColor = '#fff',
+        int $imgWidth = 120,
+        int $imgHeight = 40,
+        int $noiseLines = 10,
+        int $noiseDots = 25
+    ): array {
+        $text = self::randomCaptchaCode();
+        self::storeCaptchaCodeInSession($text);
+
+        $font = GeneralUtility::getFileAbsFileName('EXT:ns_news_comments/Resources/Public/fonts/monofont.ttf');
+        if ($font === '' || !is_file($font)) {
+            $font = Environment::getPublicPath() . '/typo3conf/ext/ns_news_comments/Resources/Public/fonts/monofont.ttf';
         }
-        if (Environment::isComposerMode()) {
-            $assetPath = $this->getPath('PHP/', 'ns_news_comments');
-            $normalizedParams = $this->request->getAttribute('normalizedParams');
-            $basePath = $normalizedParams instanceof NormalizedParams
-                ? $normalizedParams->getSiteUrl()
-                : '';
-            return [
-                'captcha' => $basePath . $assetPath . 'captcha.php',
-                'verification' => $basePath . $assetPath . 'verify.php',
-            ];
+
+        $textRgb = self::hexToRgb($textColor);
+        $bgRgb = self::hexToRgb($backgroundColor);
+        $fontSize = (int)($imgHeight * 0.75);
+
+        $im = imagecreatetruecolor($imgWidth, $imgHeight);
+        $textAllocated = imagecolorallocate($im, $textRgb['r'], $textRgb['g'], $textRgb['b']);
+        $bgAllocated = imagecolorallocate($im, $bgRgb['r'], $bgRgb['g'], $bgRgb['b']);
+        imagefill($im, 0, 0, $bgAllocated);
+
+        if ($noiseLines > 0) {
+            $noiseRgb = self::hexToRgb('#162453');
+            $noiseAllocated = imagecolorallocate($im, $noiseRgb['r'], $noiseRgb['g'], $noiseRgb['b']);
+            for ($i = 0; $i < $noiseLines; $i++) {
+                imageline(
+                    $im,
+                    random_int(0, $imgWidth),
+                    random_int(0, $imgHeight),
+                    random_int(0, $imgWidth),
+                    random_int(0, $imgHeight),
+                    $noiseAllocated
+                );
+            }
         }
-        $basePath = PathUtility::stripPathSitePrefix(ExtensionManagementUtility::extPath('ns_news_comments'));
+
+        if ($noiseDots > 0) {
+            for ($i = 0; $i < $noiseDots; $i++) {
+                imagefilledellipse(
+                    $im,
+                    random_int(0, $imgWidth),
+                    random_int(0, $imgHeight),
+                    3,
+                    3,
+                    $textAllocated
+                );
+            }
+        }
+
+        [$x, $y] = self::imageTtfCenter($im, $text, $font, $fontSize);
+        imagettftext($im, $fontSize, 0, $x, $y, $textAllocated, $font, $text);
+
+        ob_start();
+        imagejpeg($im, null, 90);
+        $body = (string)ob_get_clean();
+        imagedestroy($im);
+
         return [
-            'captcha' => '/' . $basePath . 'Resources/Public/PHP/captcha.php',
-            'verification' => '/' . $basePath . 'Resources/Public/PHP/verify.php',
+            'body' => $body,
+            'headers' => [
+                'Content-Type' => 'image/jpeg',
+                'Cache-Control' => 'no-store, no-cache, must-revalidate',
+                'Pragma' => 'no-cache',
+            ],
         ];
     }
 
-    private function publicResourceUrl(string $extPath): string
+    private static function storeCaptchaCodeInSession(string $text): void
     {
-        if (class_exists(\TYPO3\CMS\Core\SystemResource\SystemResourceFactory::class)) {
-            $factory = GeneralUtility::makeInstance(\TYPO3\CMS\Core\SystemResource\SystemResourceFactory::class);
-            $publisher = GeneralUtility::makeInstance(
-                \TYPO3\CMS\Core\SystemResource\Publishing\SystemResourcePublisherInterface::class
-            );
-            $resource = $factory->createPublicResource($extPath);
-            $options = new \TYPO3\CMS\Core\SystemResource\Publishing\UriGenerationOptions(
-                absoluteUri: true,
-                cacheBusting: false
-            );
+        $previousName = session_name();
+        $wasActive = session_status() === PHP_SESSION_ACTIVE;
+        if ($wasActive) {
+            session_write_close();
+        }
 
-            return (string)$publisher->generateUri($resource, $this->request, $options);
+        session_name(self::CAPTCHA_SESSION_NAME);
+        session_start([
+            'cookie_httponly' => true,
+            'cookie_samesite' => 'Lax',
+        ]);
+        $_SESSION[self::CAPTCHA_SESSION_KEY] = $text;
+        session_write_close();
+
+        session_name($previousName);
+        if ($wasActive) {
+            session_start();
+        }
+    }
+
+    private static function randomCaptchaCode(int $characters = 6, string $letters = '23456789bcdfghjkmnpqrstvwxyz'): string
+    {
+        $str = '';
+        $max = strlen($letters) - 1;
+        for ($i = 0; $i < $characters; $i++) {
+            $str .= $letters[random_int(0, $max)];
+        }
+
+        return $str;
+    }
+
+    /**
+     * @return array{r: int, g: int, b: int}
+     */
+    private static function hexToRgb(string $colour): array
+    {
+        if ($colour[0] === '#') {
+            $colour = substr($colour, 1);
+        }
+        if (strlen($colour) === 3) {
+            $colour = $colour[0] . $colour[0] . $colour[1] . $colour[1] . $colour[2] . $colour[2];
+        }
+
+        return [
+            'r' => (int)hexdec(substr($colour, 0, 2)),
+            'g' => (int)hexdec(substr($colour, 2, 2)),
+            'b' => (int)hexdec(substr($colour, 4, 2)),
+        ];
+    }
+
+    /**
+     * @return array{0: int, 1: int}
+     */
+    private static function imageTtfCenter($image, string $text, string $font, int $size, int $angle = 8): array
+    {
+        $xi = imagesx($image);
+        $yi = imagesy($image);
+        $box = imagettfbbox($size, $angle, $font, $text);
+        $xr = abs(max($box[2], $box[4]));
+        $yr = abs(max($box[5], $box[7]));
+
+        return [(int)(($xi - $xr) / 2), (int)(($yi + $yr) / 2)];
+    }
+
+    /**
+     * Cookie-bound CSRF token: attacker cannot read the victim cookie cross-origin,
+     * so a token fetched on the attacker browser will not match the victim cookie.
+     *
+     * @return array{token: string, setCookie: string}
+     */
+    private function issueCsrfToken(): array
+    {
+        $cookieId = (string)($this->request->getCookieParams()[self::CSRF_COOKIE_NAME] ?? '');
+        $setCookie = '';
+        if ($cookieId === '' || !preg_match('/^[a-f0-9]{32}$/', $cookieId)) {
+            $cookieId = bin2hex(random_bytes(16));
+            $normalizedParams = $this->request->getAttribute('normalizedParams');
+            $secure = $normalizedParams instanceof NormalizedParams && $normalizedParams->isHttps();
+            $setCookie = sprintf(
+                '%s=%s; Path=/; HttpOnly; SameSite=Lax%s',
+                self::CSRF_COOKIE_NAME,
+                $cookieId,
+                $secure ? '; Secure' : ''
+            );
+        }
+
+        return [
+            'token' => $this->hmacCsrfToken($cookieId, $this->pageUid),
+            'setCookie' => $setCookie,
+        ];
+    }
+
+    private function isValidCsrfToken(string $submitted): bool
+    {
+        $submitted = trim($submitted);
+        if ($submitted === '') {
+            return false;
+        }
+        $cookieId = (string)($this->request->getCookieParams()[self::CSRF_COOKIE_NAME] ?? '');
+        if ($cookieId === '' || !preg_match('/^[a-f0-9]{32}$/', $cookieId)) {
+            return false;
+        }
+
+        return hash_equals($this->hmacCsrfToken($cookieId, $this->pageUid), $submitted);
+    }
+
+    private function hmacCsrfToken(string $cookieId, int $pageUid): string
+    {
+        $payload = $cookieId . '|' . $pageUid;
+        if (class_exists(HashService::class)) {
+            return GeneralUtility::makeInstance(HashService::class)->hmac($payload, self::CSRF_HMAC_SECRET);
         }
 
         // @extensionScannerIgnoreLine
-        return PathUtility::getPublicResourceWebPath($extPath);
+        return GeneralUtility::hmac($payload, self::CSRF_HMAC_SECRET);
     }
 
-    private function isCaptchaRequired(): bool
+    /**
+     * typeNum create has no FlexForm settings. Captcha on/off is carried by an
+     * HMAC-signed captchaMode from the list form — never by "is captcha_code present?"
+     * and never by bare TypoScript defaults on the AJAX PAGE.
+     * Unknown / invalid → fail closed (captcha required).
+     *
+     * @param array<string, mixed> $arguments
+     */
+    private function isCaptchaRequired(array $arguments): bool
     {
-        $disableCaptcha = $this->settings['captcha'] ?? '1';
+        $captchaMode = (string)($arguments['captchaMode'] ?? '');
+        $captchaModeHmac = (string)($arguments['captchaModeHmac'] ?? '');
+        if (($captchaMode === '0' || $captchaMode === '1') && $captchaModeHmac !== '') {
+            $payload = $this->buildCaptchaModePayload($this->pageUid, $captchaMode);
+            if ($this->isTrustedCaptchaMode($payload, $captchaModeHmac)) {
+                return $captchaMode === '0';
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param array<string, mixed> $settings
+     */
+    private function isCaptchaEnabledInSettings(array $settings): bool
+    {
+        $disableCaptcha = $settings['captcha'] ?? '1';
 
         return $disableCaptcha === '0' || $disableCaptcha === '' || $disableCaptcha === 0 || $disableCaptcha === false;
+    }
+
+    /**
+     * @param array<string, mixed> $setting
+     */
+    private function resolveCaptchaModeFromSettings(array $setting): string
+    {
+        return $this->isCaptchaEnabledInSettings($setting) ? '0' : '1';
+    }
+
+    private function buildCaptchaModePayload(int $pageUid, string $captchaMode): string
+    {
+        return $pageUid . '|' . $captchaMode;
     }
 
     private function isTermsAcceptanceRequired(): bool
@@ -438,20 +671,26 @@ class CommentController extends ActionController
 
     /**
      * AJAX create runs as a PAGE USER, so FlexForm from the plugin is not in $this->settings.
-     * listAction signs the resolved flag; a matching hmac is the plugin value, otherwise TypoScript.
+     * listAction signs pageUid|flag; matching HMAC is authoritative.
+     * Missing/invalid HMAC → fail closed (require approval).
+     *
+     * @param array<string, mixed> $arguments
      */
     private function resolveCommentApprovalRequired(array $arguments): bool
     {
         $posted = ((string)($arguments['approval'] ?? '')) === '1' ? '1' : '0';
         $hmac = (string)($arguments['approvalHmac'] ?? '');
-        if ($hmac === '') {
-            return $this->isCommentApprovalRequired();
-        }
-        if (!$this->isTrustedApprovalFlag($posted, $hmac)) {
-            return true;
+        $payload = $this->buildApprovalPayload($this->pageUid, $posted);
+        if ($hmac !== '' && $this->isTrustedApprovalFlag($payload, $hmac)) {
+            return $posted === '1';
         }
 
-        return $posted === '1';
+        return true;
+    }
+
+    private function buildApprovalPayload(int $pageUid, string $flag): string
+    {
+        return $pageUid . '|' . ($flag === '1' ? '1' : '0');
     }
 
     private function isValidCaptcha(string $submitted): bool
@@ -461,20 +700,15 @@ class CommentController extends ActionController
             return false;
         }
 
-        $expected = $this->withCaptchaSession(static function (array &$session): string {
-            return (string)($session[self::CAPTCHA_SESSION_KEY] ?? '');
-        });
-
-        if ($expected === '' || !hash_equals($expected, $submitted)) {
-            return false;
-        }
-
-        $this->withCaptchaSession(static function (array &$session): string {
+        return $this->withCaptchaSession(function (array &$session) use ($submitted): string {
+            $expected = (string)($session[self::CAPTCHA_SESSION_KEY] ?? '');
+            if ($expected === '' || !hash_equals($expected, $submitted)) {
+                return '0';
+            }
             unset($session[self::CAPTCHA_SESSION_KEY]);
-            return '';
-        });
 
-        return true;
+            return '1';
+        }) === '1';
     }
 
     /**
@@ -535,15 +769,30 @@ class CommentController extends ActionController
         return GeneralUtility::hmac($pid, self::STORAGE_PID_HMAC_SECRET);
     }
 
-    private function hmacApprovalFlag(string $flag): string
+    private function hmacApprovalFlag(string $payload): string
     {
-        $flag = $flag === '1' ? '1' : '0';
+        if ($payload === '') {
+            return '';
+        }
         if (class_exists(HashService::class)) {
-            return GeneralUtility::makeInstance(HashService::class)->hmac($flag, self::APPROVAL_HMAC_SECRET);
+            return GeneralUtility::makeInstance(HashService::class)->hmac($payload, self::APPROVAL_HMAC_SECRET);
         }
 
         // @extensionScannerIgnoreLine
-        return GeneralUtility::hmac($flag, self::APPROVAL_HMAC_SECRET);
+        return GeneralUtility::hmac($payload, self::APPROVAL_HMAC_SECRET);
+    }
+
+    private function hmacCaptchaMode(string $payload): string
+    {
+        if ($payload === '') {
+            return '';
+        }
+        if (class_exists(HashService::class)) {
+            return GeneralUtility::makeInstance(HashService::class)->hmac($payload, self::CAPTCHA_MODE_HMAC_SECRET);
+        }
+
+        // @extensionScannerIgnoreLine
+        return GeneralUtility::hmac($payload, self::CAPTCHA_MODE_HMAC_SECRET);
     }
 
     private function isTrustedStoragePid(string $pid, string $hmac): bool
@@ -551,8 +800,13 @@ class CommentController extends ActionController
         return $pid !== '' && $hmac !== '' && hash_equals($this->hmacStoragePid($pid), $hmac);
     }
 
-    private function isTrustedApprovalFlag(string $flag, string $hmac): bool
+    private function isTrustedApprovalFlag(string $payload, string $hmac): bool
     {
-        return $hmac !== '' && hash_equals($this->hmacApprovalFlag($flag), $hmac);
+        return $payload !== '' && $hmac !== '' && hash_equals($this->hmacApprovalFlag($payload), $hmac);
+    }
+
+    private function isTrustedCaptchaMode(string $payload, string $hmac): bool
+    {
+        return $payload !== '' && $hmac !== '' && hash_equals($this->hmacCaptchaMode($payload), $hmac);
     }
 }
